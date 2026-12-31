@@ -234,6 +234,26 @@ impl<'a> Flash<'a> {
         Ok(EraseStep::Pending)
     }
 
+    /// Bytewise program, then read the window back and re-program any byte that
+    /// did not stick. USB frames are occasionally dropped, so one pass is not
+    /// enough. Only bits going 1 to 0 can be fixed without an erase.
+    fn program_verified(&mut self, addr: usize, bytes: &[u8]) -> Result<()> {
+        let mut todo = bytes.to_vec();
+        for _ in 0..5 {
+            self.sfc.program_bytes(self.writer, addr, &todo, true)?;
+            let got = self.sfc.read_bus(addr, bytes.len())?;
+            todo = bytes
+                .iter()
+                .zip(&got)
+                .map(|(&w, &g)| if w == g { 0xFF } else { w })
+                .collect();
+            if todo.iter().all(|&b| b == 0xFF) {
+                return Ok(());
+            }
+        }
+        Err(crate::Error::FlashVerifyFailed)
+    }
+
     fn send_bulk(&mut self, mut addr: usize, data: &[u8]) -> Result<()> {
         let mut owned = Vec::new();
         let mut off = 0;
@@ -323,7 +343,7 @@ impl Program for Flash<'_> {
                 FlashMode::Lo => (mode0_addr(off), window_bytes(data, WINDOW_LO)),
                 _ => (mode1_addr(off), window_bytes(data, WINDOW_HI)),
             };
-            return self.sfc.program_bytes(self.writer, addr, &bytes, true);
+            return self.program_verified(addr, &bytes);
         }
         match self.mode {
             FlashMode::Lo => self.send_bulk(mode0_addr(off), &window_bytes(data, WINDOW_LO)),

@@ -468,6 +468,20 @@ fn cmd_snes_write_save(args: &[String]) -> Result<(), Error> {
 }
 
 fn cmd_debug(args: &[String]) -> Result<(), Error> {
+    if args.len() == 3 && args[0] == "patch" {
+        let addr = parse_c_int(&args[1])
+            .and_then(|v| usize::try_from(v).ok())
+            .ok_or_else(|| Error::Cli(format!("debug: bad address: {}", args[1])))?;
+        let data = std::fs::read(&args[2]).map_err(Error::Io)?;
+        let dev = open_device()?;
+        let mut sfc = SFC::new(Box::new(dev));
+        sfc.init()?;
+        sfc.program_bytes(0x0B, addr, &data, true)?;
+        let got = sfc.read_bus(addr, data.len())?;
+        let bad = got.iter().zip(&data).filter(|(g, w)| **w != 0xFF && g != w).count();
+        eprintln!("patched {} bytes at {addr:#08x}, {bad} mismatches", data.len());
+        return Ok(());
+    }
     if args.len() == 3 && args[0] == "progn" {
         let num = |s: &String| {
             parse_c_int(s).ok_or_else(|| Error::Cli(format!("debug: bad number: {s}")))
