@@ -112,6 +112,52 @@ impl SFC {
         self.read_bus(addr, data.len())
     }
 
+    /// Program `data` at `addr` one byte at a time (4 frames per byte, batched).
+    /// Bytes equal to 0xFF are skipped since the chip is erased.
+    pub fn program_bytes(&mut self, op: u8, addr: usize, data: &[u8], bypass: bool) -> Result<()> {
+        let mk = |a: usize, v: u8| -> [u8; crate::protocol::FRAME_SIZE] {
+            let mut f = Frame::new(GROUP_SFC, op);
+            f.set_u24(3, a as u32);
+            f.set(7, v);
+            f.finish();
+            *f.as_bytes()
+        };
+        let mut frames: Vec<[u8; crate::protocol::FRAME_SIZE]> = Vec::new();
+        let flush = |sfc: &mut Self, frames: &mut Vec<[u8; crate::protocol::FRAME_SIZE]>| {
+            if frames.is_empty() {
+                return Ok(());
+            }
+            let refs: Vec<&[u8]> = frames.iter().map(|f| f.as_slice()).collect();
+            let r = sfc.send_frames(&refs);
+            frames.clear();
+            r
+        };
+        if bypass {
+            frames.push(mk(0x8AAA, 0xAA));
+            frames.push(mk(0x8555, 0x55));
+            frames.push(mk(0x8AAA, 0x20));
+        }
+        for (i, &b) in data.iter().enumerate() {
+            if b == 0xFF {
+                continue;
+            }
+            if !bypass {
+                frames.push(mk(0x8AAA, 0xAA));
+                frames.push(mk(0x8555, 0x55));
+            }
+            frames.push(mk(0x8AAA, 0xA0));
+            frames.push(mk(addr + i, b));
+            if frames.len() >= 1024 {
+                flush(self, &mut frames)?;
+            }
+        }
+        if bypass {
+            frames.push(mk(0x8AAA, 0x90));
+            frames.push(mk(0x8AAA, 0x00));
+        }
+        flush(self, &mut frames)
+    }
+
     pub fn write_bus_byte(&mut self, addr: usize, v: u8) -> Result<()> {
         self.write_opcode_byte(OP_SFC_WRITE_BYTE, addr, v)
     }

@@ -46,7 +46,7 @@ fn usage(err: Option<Error>) -> Result<(), Error> {
   retrodump snes dump [-o FILE]     dump the ROM
   retrodump snes read-save [-o FILE]
   retrodump snes write-save FILE
-  retrodump snes flash FILE         program a flash cart
+  retrodump snes flash [--bytewise] FILE   program a flash cart
   retrodump debug peek ADDR LEN     hexdump bus addresses via DUMP.ROM
   retrodump help"
     );
@@ -361,6 +361,7 @@ fn cmd_snes_flash(args: &[String]) -> Result<(), Error> {
     eprintln!("flashing {} bytes ({})", image.len(), mapper.name());
     let written = {
         let mut flash = snes::Flash::new(&mut sfc, mapper);
+        flash.set_bytewise(has_flag(args, "bytewise"));
         let mut last = -1i64;
         retrodump::cart::program_image(
             &mut flash,
@@ -467,6 +468,24 @@ fn cmd_snes_write_save(args: &[String]) -> Result<(), Error> {
 }
 
 fn cmd_debug(args: &[String]) -> Result<(), Error> {
+    if args.len() == 3 && args[0] == "progn" {
+        let num = |s: &String| {
+            parse_c_int(s).ok_or_else(|| Error::Cli(format!("debug: bad number: {s}")))
+        };
+        let addr = num(&args[1])? as usize;
+        let n = num(&args[2])? as usize;
+        let data: Vec<u8> = (0..n).map(|i| (i as u8) ^ 0x5A).collect();
+        let dev = open_device()?;
+        let mut sfc = SFC::new(Box::new(dev));
+        sfc.init()?;
+        let t = std::time::Instant::now();
+        sfc.program_bytes(0x0B, addr, &data, std::env::var("BYPASS").is_ok())?;
+        let dt = t.elapsed();
+        let got = sfc.read_bus(addr, n)?;
+        let bad = got.iter().zip(&data).filter(|(a, b)| a != b).count();
+        eprintln!("progn {n} bytes in {dt:.2?}, {bad} mismatches");
+        return Ok(());
+    }
     if args.len() == 3 && args[0] == "bulk" {
         let num = |s: &String| {
             parse_c_int(s).ok_or_else(|| Error::Cli(format!("debug: bad number: {s}")))

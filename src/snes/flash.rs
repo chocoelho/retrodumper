@@ -112,6 +112,9 @@ pub struct Flash<'a> {
     flash_size: usize,
     erase_at: usize,
     erase_cmd_sent: bool,
+    /// Program one byte at a time (unlock bypass) instead of the firmware's
+    /// bulk opcodes, which do not program C2C2 boards.
+    bytewise: bool,
 }
 
 impl<'a> Flash<'a> {
@@ -127,7 +130,12 @@ impl<'a> Flash<'a> {
             flash_size: 0,
             erase_at: 0,
             erase_cmd_sent: false,
+            bytewise: false,
         }
+    }
+
+    pub fn set_bytewise(&mut self, on: bool) {
+        self.bytewise = on;
     }
 
     fn cmd(&mut self, addr: usize, val: u8) -> Result<()> {
@@ -310,6 +318,13 @@ impl Program for Flash<'_> {
     fn program_chunk(&mut self, off: usize, data: &[u8]) -> Result<()> {
         // Mode 0/1 always submit a full window (`0x472f70` pushes 0x8000
         // or 0x10000). A short tail is filled with 0xFF.
+        if self.bytewise && self.mode != FlashMode::Homebrew {
+            let (addr, bytes) = match self.mode {
+                FlashMode::Lo => (mode0_addr(off), window_bytes(data, WINDOW_LO)),
+                _ => (mode1_addr(off), window_bytes(data, WINDOW_HI)),
+            };
+            return self.sfc.program_bytes(self.writer, addr, &bytes, true);
+        }
         match self.mode {
             FlashMode::Lo => self.send_bulk(mode0_addr(off), &window_bytes(data, WINDOW_LO)),
             FlashMode::Hi => self.send_bulk(mode1_addr(off), &window_bytes(data, WINDOW_HI)),
