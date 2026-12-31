@@ -88,6 +88,30 @@ impl SFC {
         Ok(resp[0])
     }
 
+    /// Debug probe: program one byte with the AMD unlock sequence through
+    /// `op`, then return the value read back at `addr`.
+    pub fn debug_program_byte(&mut self, op: u8, addr: usize, v: u8) -> Result<u8> {
+        self.write_opcode_byte(op, 0x8AAA, 0xAA)?;
+        self.write_opcode_byte(op, 0x8555, 0x55)?;
+        self.write_opcode_byte(op, 0x8AAA, 0xA0)?;
+        self.write_opcode_byte(op, addr, v)?;
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        Ok(self.read_bus(addr, 1)?[0])
+    }
+
+    /// Debug probe: send one bulk-program frame with `op`, then read it back.
+    pub fn debug_bulk(&mut self, op: u8, addr: usize, data: &[u8]) -> Result<Vec<u8>> {
+        let mut f = Frame::new(GROUP_SFC, op);
+        f.set_u32(4, addr as u32);
+        f.set_u16(8, data.len() as u16);
+        f.set_bytes(0x0C, data);
+        f.finish();
+        let bytes: &[u8] = f.as_bytes();
+        self.dev.send(&[bytes])?;
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        self.read_bus(addr, data.len())
+    }
+
     pub fn write_bus_byte(&mut self, addr: usize, v: u8) -> Result<()> {
         self.write_opcode_byte(OP_SFC_WRITE_BYTE, addr, v)
     }

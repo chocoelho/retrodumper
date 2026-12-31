@@ -467,6 +467,34 @@ fn cmd_snes_write_save(args: &[String]) -> Result<(), Error> {
 }
 
 fn cmd_debug(args: &[String]) -> Result<(), Error> {
+    if args.len() == 3 && args[0] == "bulk" {
+        let num = |s: &String| {
+            parse_c_int(s).ok_or_else(|| Error::Cli(format!("debug: bad number: {s}")))
+        };
+        let addr = num(&args[1])? as usize;
+        let op = num(&args[2])? as u8;
+        let data: Vec<u8> = (0..16u8).map(|i| 0xA0 | i).collect();
+        let dev = open_device()?;
+        let mut sfc = SFC::new(Box::new(dev));
+        sfc.init()?;
+        let got = sfc.debug_bulk(op, addr, &data)?;
+        eprintln!("bulk op {op:#04x} {addr:#08x}\n sent {data:02x?}\n  got {got:02x?}");
+        return Ok(());
+    }
+    if args.len() == 4 && args[0] == "prog" {
+        let num = |s: &String| {
+            parse_c_int(s).ok_or_else(|| Error::Cli(format!("debug: bad number: {s}")))
+        };
+        let addr = num(&args[1])? as usize;
+        let val = num(&args[2])? as u8;
+        let op = num(&args[3])? as u8;
+        let dev = open_device()?;
+        let mut sfc = SFC::new(Box::new(dev));
+        sfc.init()?;
+        let got = sfc.debug_program_byte(op, addr, val)?;
+        eprintln!("prog op {op:#04x} {addr:#08x} <- {val:#04x}, read back {got:#04x}");
+        return Ok(());
+    }
     if args.len() != 3 || args[0] != "peek" {
         return Err(Error::Cli("usage: retrodump debug peek ADDR LEN".into()));
     }
