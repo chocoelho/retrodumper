@@ -161,6 +161,18 @@ impl SFC {
         bypass: bool,
         addrs: ByteProgramAddrs,
     ) -> Result<()> {
+        self.program_bytes_progress(op, addr, data, bypass, addrs, &mut |_, _| {})
+    }
+
+    pub fn program_bytes_progress(
+        &mut self,
+        op: u8,
+        addr: usize,
+        data: &[u8],
+        bypass: bool,
+        addrs: ByteProgramAddrs,
+        on_batch: &mut dyn FnMut(usize, usize),
+    ) -> Result<()> {
         // Linux usb-storage `max_sectors_kb` defaults to 120 KiB (240 512-byte
         // frames). 100 bytes in bypass mode = 8 preamble + 200 payload + 4
         // epilogue = 212 frames (106 KiB); 56 bytes in plain 4-cycle mode =
@@ -177,6 +189,7 @@ impl SFC {
             .map(|(i, b)| (addr + i, b))
             .collect();
         if pairs.is_empty() {
+            on_batch(data.len(), data.len());
             return Ok(());
         }
 
@@ -228,6 +241,9 @@ impl SFC {
             }
             let refs: Vec<&[u8]> = frames.iter().map(|f| f.as_slice()).collect();
             self.send_frames(&refs)?;
+            if let Some(&(last_addr, _)) = chunk.last() {
+                on_batch((last_addr - addr + 1).min(data.len()), data.len());
+            }
         }
         Ok(())
     }

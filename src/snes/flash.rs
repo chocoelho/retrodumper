@@ -122,6 +122,8 @@ pub struct Flash<'a> {
     /// Preceding even 32 KiB LoROM window, preserved so a 64 KiB sector erase on
     /// an odd LoROM window can restore both halves of the sector.
     prev_lo_window: Vec<u8>,
+    /// Optional sub-window bytewise progress callback `(done_bytes, total_bytes)`.
+    sub_progress: Option<Box<dyn FnMut(usize, usize) + 'a>>,
 }
 
 impl<'a> Flash<'a> {
@@ -141,11 +143,16 @@ impl<'a> Flash<'a> {
             image_len: 0,
             zero_sink: None,
             prev_lo_window: Vec::new(),
+            sub_progress: None,
         }
     }
 
     pub fn set_bytewise(&mut self, on: bool) {
         self.bytewise = on;
+    }
+
+    pub fn set_sub_progress(&mut self, cb: impl FnMut(usize, usize) + 'a) {
+        self.sub_progress = Some(Box::new(cb));
     }
 
     fn cmd(&mut self, addr: usize, val: u8) -> Result<()> {
@@ -334,10 +341,11 @@ impl<'a> Flash<'a> {
     /// Program one window with up to 5 missing-bit retry passes.
     /// Returns `Ok(true)` if verified clean, `Ok(false)` if a `1 -> 0` bit flip
     /// requires a sector erase, or `Err(FlashVerifyFailed)` if bits fail to stick.
-    fn program_window_once(&mut self, addr: usize, bytes: &[u8]) -> Result<bool> {
+    fn program_window_once(&mut self, off: usize, addr: usize, bytes: &[u8]) -> Result<bool> {
         let (addrs, bypass, defer_unlock_cells) = self.prepare_bytewise_addrs(addr, bytes)?;
         let mut todo = bytes.to_vec();
-        for _ in 0..5 {
+        let total = self.image_len;
+        for pass in 0..5 {
             let tail = if defer_unlock_cells && todo.len() > 0xAAA {
                 let a = std::mem::replace(&mut todo[0xAAA], 0xFF);
                 let b = std::mem::replace(&mut todo[0x555], 0xFF);
@@ -345,8 +353,24 @@ impl<'a> Flash<'a> {
             } else {
                 None
             };
-            self.sfc
-                .program_bytes(self.writer, addr, &todo, bypass, addrs)?;
+            if pass == 0
+                && let Some(cb) = self.sub_progress.as_mut()
+            {
+                self.sfc.program_bytes_progress(
+                    self.writer,
+                    addr,
+                    &todo,
+                    bypass,
+                    addrs,
+                    &mut |win_done, _| {
+                        let done = (off + win_done).min(total);
+                        cb(done, total);
+                    },
+                )?;
+            } else {
+                self.sfc
+                    .program_bytes(self.writer, addr, &todo, bypass, addrs)?;
+            }
             if let Some((a, b)) = tail {
                 if a != 0xFF {
                     self.sfc
@@ -410,7 +434,7 @@ impl<'a> Flash<'a> {
 
     /// Bytewise program with read-back retry and sector-erase self-healing.
     fn program_verified(&mut self, off: usize, addr: usize, bytes: &[u8]) -> Result<()> {
-        if self.program_window_once(addr, bytes)? {
+        if self.program_window_once(off, addr, bytes)? {
             if self.mode == FlashMode::Lo && (off & 0xFFFF) == 0 {
                 self.prev_lo_window.clear();
                 self.prev_lo_window.extend_from_slice(bytes);
@@ -426,15 +450,16 @@ impl<'a> Flash<'a> {
             && (off & 0xFFFF) == WINDOW_LO
             && !self.prev_lo_window.is_empty()
         {
-            let prev_addr = mode0_addr(off - WINDOW_LO);
+            let prev_off = off - WINDOW_LO;
+            let prev_addr = mode0_addr(prev_off);
             let prev = self.prev_lo_window.clone();
             if self.sfc.read_bus(prev_addr, prev.len())? != prev
-                && !self.program_window_once(prev_addr, &prev)?
+                && !self.program_window_once(prev_off, prev_addr, &prev)?
             {
                 return Err(crate::Error::FlashVerifyFailed);
             }
         }
-        if self.program_window_once(addr, bytes)? {
+        if self.program_window_once(off, addr, bytes)? {
             if self.mode == FlashMode::Lo && (off & 0xFFFF) == 0 {
                 self.prev_lo_window.clear();
                 self.prev_lo_window.extend_from_slice(bytes);

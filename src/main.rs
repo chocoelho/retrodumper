@@ -46,7 +46,7 @@ fn usage(err: Option<Error>) -> Result<(), Error> {
   retrodump snes dump [-o FILE]     dump the ROM
   retrodump snes read-save [-o FILE]
   retrodump snes write-save FILE
-  retrodump snes flash [--bytewise] FILE   program a flash cart
+  retrodump snes flash [--bytewise] [--strip-header] FILE   program a flash cart
   retrodump debug peek ADDR LEN     hexdump bus addresses via DUMP.ROM
   retrodump help"
     );
@@ -253,6 +253,7 @@ fn cmd_snes_dump(args: &[String]) -> Result<(), Error> {
     let size = get_int(args, "size")?;
     let mmc = get_int(args, "mmc")?;
     let no_verify = has_flag(args, "no-verify");
+    let machine_progress = has_flag(args, "progress");
 
     let dev = open_device()?;
     let mut sfc = SFC::new(Box::new(dev));
@@ -269,9 +270,17 @@ fn cmd_snes_dump(args: &[String]) -> Result<(), Error> {
     {
         let mut dumper = snes::Dumper::new(&mut sfc, choice.mapper, choice.size);
         let last = &mut -1i64;
-        dumper.dump(&mut rom, |done, total| percent(done, total, last))?;
+        dumper.dump(&mut rom, |done, total| {
+            if machine_progress {
+                emit_progress("dump", done, total);
+            } else {
+                percent(done, total, last);
+            }
+        })?;
     }
-    eprintln!();
+    if !machine_progress {
+        eprintln!();
+    }
 
     let patched = snes::apply_known_bad_cart_patch(&mut rom);
     if patched {
@@ -346,14 +355,33 @@ fn cmd_snes_read_save(args: &[String]) -> Result<(), Error> {
     Ok(())
 }
 
+fn maybe_strip_copier_header(image: &[u8], strip: bool) -> (&[u8], bool) {
+    if strip && image.len() >= 1024 + 512 && image.len() % 1024 == 512 {
+        (&image[512..], true)
+    } else {
+        (image, false)
+    }
+}
+
+fn emit_progress(phase: &str, done: usize, total: usize) {
+    eprintln!("PROGRESS {phase} {done} {total}");
+}
+
 fn cmd_snes_flash(args: &[String]) -> Result<(), Error> {
     let mmc = get_int(args, "mmc")?;
     let no_verify = has_flag(args, "no-verify");
+    let strip_header = has_flag(args, "strip-header");
+    let machine_progress = has_flag(args, "progress");
+    let bytewise = has_flag(args, "bytewise");
     let file = positionals(args)
         .into_iter()
         .next()
         .ok_or_else(|| Error::Cli("usage: retrodump snes flash FILE".into()))?;
-    let image = std::fs::read(&file).map_err(Error::Io)?;
+    let raw = std::fs::read(&file).map_err(Error::Io)?;
+    let (image, stripped) = maybe_strip_copier_header(&raw, strip_header);
+    if stripped {
+        eprintln!("stripped 512-byte copier header ({} -> {} bytes)", raw.len(), image.len());
+    }
 
     let dev = open_device()?;
     let mut sfc = SFC::new(Box::new(dev));
@@ -361,27 +389,50 @@ fn cmd_snes_flash(args: &[String]) -> Result<(), Error> {
     eprintln!("flashing {} bytes ({})", image.len(), mapper.name());
     let written = {
         let mut flash = snes::Flash::new(&mut sfc, mapper);
-        flash.set_bytewise(has_flag(args, "bytewise"));
+        flash.set_bytewise(bytewise);
+        if machine_progress && bytewise {
+            flash.set_sub_progress(|done, total| emit_progress("write", done, total));
+        }
         let mut last = -1i64;
+        let image_len = image.len();
         retrodump::cart::program_image(
             &mut flash,
-            &image,
+            image,
             |n| eprintln!("flash: {n} bytes"),
-            || eprintln!("erasing..."),
+            || {
+                eprintln!("erasing...");
+                if machine_progress {
+                    emit_progress("erase", 0, image_len);
+                }
+            },
             || std::thread::sleep(std::time::Duration::from_secs(1)),
-            |done, total| percent(done, total, &mut last),
+            |done, total| {
+                if machine_progress {
+                    emit_progress("write", done, total);
+                } else {
+                    percent(done, total, &mut last);
+                }
+            },
         )?
     };
-    eprintln!();
+    if !machine_progress {
+        eprintln!();
+    }
     if no_verify {
         eprintln!("verification skipped");
     } else {
         let mut got = Vec::new();
         let mut last = -1i64;
         snes::Dumper::new(&mut sfc, mapper, written.len()).dump(&mut got, |done, total| {
-            percent(done, total, &mut last);
+            if machine_progress {
+                emit_progress("verify", done, total);
+            } else {
+                percent(done, total, &mut last);
+            }
         })?;
-        eprintln!();
+        if !machine_progress {
+            eprintln!();
+        }
         if got != written {
             return Err(Error::FlashVerifyFailed);
         }
@@ -643,5 +694,24 @@ mod tests {
         assert_eq!(super::positionals(&args), vec!["game.sfc".to_string()]);
         let args = ["game.sfc", "--mmc=2"].map(str::to_string).to_vec();
         assert_eq!(super::positionals(&args), vec!["game.sfc".to_string()]);
+    }
+
+    #[test]
+    fn strip_copier_header_only_strips_512_mod_1024() {
+        let mut smc = vec![0xAAu8; 512];
+        smc.extend_from_slice(&[0x55u8; 32768]);
+        let (out, stripped) = super::maybe_strip_copier_header(&smc, true);
+        assert!(stripped);
+        assert_eq!(out.len(), 32768);
+        assert_eq!(out[0], 0x55);
+
+        let (out, stripped) = super::maybe_strip_copier_header(&smc, false);
+        assert!(!stripped);
+        assert_eq!(out.len(), 33280);
+
+        let sfc = vec![0x55u8; 32768];
+        let (out, stripped) = super::maybe_strip_copier_header(&sfc, true);
+        assert!(!stripped);
+        assert_eq!(out.len(), 32768);
     }
 }
