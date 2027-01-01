@@ -487,7 +487,18 @@ fn cmd_debug(args: &[String]) -> Result<(), Error> {
         let dev = open_device()?;
         let mut sfc = SFC::new(Box::new(dev));
         sfc.init()?;
-        sfc.program_bytes(0x0B, addr, &data, std::env::var("NOBYPASS").is_err())?;
+        let base = (addr & !0x7FFF) | 0x80_0000;
+        let addrs = snes::ByteProgramAddrs {
+            unlock: (base + 0xAAA, base + 0x555),
+            sink: base,
+        };
+        sfc.program_bytes(
+            0x0B,
+            addr,
+            &data,
+            std::env::var("NOBYPASS").is_err(),
+            addrs,
+        )?;
         let got = sfc.read_bus(addr, data.len())?;
         let bad = got.iter().zip(&data).filter(|(g, w)| **w != 0xFF && g != w).count();
         eprintln!("patched {} bytes at {addr:#08x}, {bad} mismatches", data.len());
@@ -503,8 +514,19 @@ fn cmd_debug(args: &[String]) -> Result<(), Error> {
         let dev = open_device()?;
         let mut sfc = SFC::new(Box::new(dev));
         sfc.init()?;
+        let base = (addr & !0x7FFF) | 0x80_0000;
+        let addrs = snes::ByteProgramAddrs {
+            unlock: (base + 0xAAA, base + 0x555),
+            sink: base + 0x7F00,
+        };
         let t = std::time::Instant::now();
-        sfc.program_bytes(0x0B, addr, &data, std::env::var("BYPASS").is_ok())?;
+        sfc.program_bytes(
+            0x0B,
+            addr,
+            &data,
+            std::env::var("BYPASS").is_ok(),
+            addrs,
+        )?;
         let dt = t.elapsed();
         let got = sfc.read_bus(addr, n)?;
         let bad = got.iter().zip(&data).filter(|(a, b)| a != b).count();

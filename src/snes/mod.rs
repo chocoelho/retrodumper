@@ -18,6 +18,18 @@ pub use mapper::{Mapper, detect_mapper};
 pub use sram::sram_addr;
 pub use verify::{apply_known_bad_cart_patch, rom_checksum, trimmed_sizes, verify_checksum};
 
+/// Addresses used by [`SFC::program_bytes`] for byte-by-byte flash programming.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ByteProgramAddrs {
+    /// `(addr_aa, addr_55)` unlock-cycle addresses (low 12 bits `0xAAA` and `0x555`).
+    pub unlock: (usize, usize),
+    /// Safe address for Unlock Bypass `0xA0` and reset cycles. If a USB frame is
+    /// dropped right after `0xA0`, the next frame's byte is programmed into `sink`,
+    /// so callers pick either unused flash past the ROM image or a cell already
+    /// programmed to `0x00` (`0x00 & cmd == 0x00`).
+    pub sink: usize,
+}
+
 pub const GROUP_SFC: u8 = 0x0F;
 
 pub const OP_SFC_INIT: u8 = 0x01; // select SFC; IV[16]@0x0C, key[16]@0x1C
@@ -133,9 +145,41 @@ impl SFC {
         Ok(false)
     }
 
-    /// Program `data` at `addr` one byte at a time (4 frames per byte, batched).
-    /// Bytes equal to 0xFF are skipped since the chip is erased.
-    pub fn program_bytes(&mut self, op: u8, addr: usize, data: &[u8], bypass: bool) -> Result<()> {
+    /// Program `data` at `addr` one byte at a time in self-contained batches that
+    /// each fit inside a single 120 KiB Linux `usb-storage` SCSI `WRITE(10)` transfer.
+    ///
+    /// Each Unlock Bypass batch drains any half-finished program cycle with `0xFF`
+    /// onto `addrs.sink`, resets out of Unlock Bypass, re-enters Unlock Bypass via
+    /// `addrs.unlock`, sends `(addrs.sink, 0xA0)` + `(target, byte)` pairs, and
+    /// exits Unlock Bypass cleanly before returning. Bytes equal to `0xFF` are
+    /// skipped since an erased flash cell already holds `0xFF`.
+    pub fn program_bytes(
+        &mut self,
+        op: u8,
+        addr: usize,
+        data: &[u8],
+        bypass: bool,
+        addrs: ByteProgramAddrs,
+    ) -> Result<()> {
+        // Linux usb-storage `max_sectors_kb` defaults to 120 KiB (240 512-byte
+        // frames). 100 bytes in bypass mode = 8 preamble + 200 payload + 4
+        // epilogue = 212 frames (106 KiB); 56 bytes in plain 4-cycle mode =
+        // 1 + 224 + 1 = 226 frames (113 KiB). Both stay inside a single SCSI
+        // WRITE(10) and are idempotent if `Device::send` retries from offset 0.
+        const BYPASS_BATCH_BYTES: usize = 100;
+        const PLAIN_BATCH_BYTES: usize = 56;
+
+        let pairs: Vec<(usize, u8)> = data
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|&(_, b)| b != 0xFF)
+            .map(|(i, b)| (addr + i, b))
+            .collect();
+        if pairs.is_empty() {
+            return Ok(());
+        }
+
         let mk = |a: usize, v: u8| -> [u8; crate::protocol::FRAME_SIZE] {
             let mut f = Frame::new(GROUP_SFC, op);
             f.set_u24(3, a as u32);
@@ -143,40 +187,49 @@ impl SFC {
             f.finish();
             *f.as_bytes()
         };
-        let mut frames: Vec<[u8; crate::protocol::FRAME_SIZE]> = Vec::new();
-        let flush = |sfc: &mut Self, frames: &mut Vec<[u8; crate::protocol::FRAME_SIZE]>| {
-            if frames.is_empty() {
-                return Ok(());
+
+        let batch_len = if bypass {
+            BYPASS_BATCH_BYTES
+        } else {
+            PLAIN_BATCH_BYTES
+        };
+        let mut frames: Vec<[u8; crate::protocol::FRAME_SIZE]> = Vec::with_capacity(228);
+        for chunk in pairs.chunks(batch_len) {
+            frames.clear();
+            if bypass {
+                // Drain any stuck Cycle-2 data slot harmlessly (`cell & 0xFF == cell`),
+                // exit Unlock Bypass if active, and reset to Read mode before
+                // issuing `AA`/`55`/`20` to `addrs.unlock`.
+                frames.push(mk(addrs.sink, 0xFF));
+                frames.push(mk(addrs.sink, 0xFF));
+                frames.push(mk(addrs.sink, 0x90));
+                frames.push(mk(addrs.sink, 0x00));
+                frames.push(mk(addrs.sink, 0xF0));
+                frames.push(mk(addrs.unlock.0, 0xAA));
+                frames.push(mk(addrs.unlock.1, 0x55));
+                frames.push(mk(addrs.unlock.0, 0x20));
+                for &(target, b) in chunk {
+                    frames.push(mk(addrs.sink, 0xA0));
+                    frames.push(mk(target, b));
+                }
+                frames.push(mk(addrs.sink, 0xFF));
+                frames.push(mk(addrs.sink, 0x90));
+                frames.push(mk(addrs.sink, 0x00));
+                frames.push(mk(addrs.sink, 0xF0));
+            } else {
+                frames.push(mk(addrs.sink, 0xF0));
+                for &(target, b) in chunk {
+                    frames.push(mk(addrs.unlock.0, 0xAA));
+                    frames.push(mk(addrs.unlock.1, 0x55));
+                    frames.push(mk(addrs.unlock.0, 0xA0));
+                    frames.push(mk(target, b));
+                }
+                frames.push(mk(addrs.sink, 0xF0));
             }
             let refs: Vec<&[u8]> = frames.iter().map(|f| f.as_slice()).collect();
-            let r = sfc.send_frames(&refs);
-            frames.clear();
-            r
-        };
-        if bypass {
-            frames.push(mk(0x8AAA, 0xAA));
-            frames.push(mk(0x8555, 0x55));
-            frames.push(mk(0x8AAA, 0x20));
+            self.send_frames(&refs)?;
         }
-        for (i, &b) in data.iter().enumerate() {
-            if b == 0xFF {
-                continue;
-            }
-            if !bypass {
-                frames.push(mk(0x8AAA, 0xAA));
-                frames.push(mk(0x8555, 0x55));
-            }
-            frames.push(mk(0x8AAA, 0xA0));
-            frames.push(mk(addr + i, b));
-            if frames.len() >= 1024 {
-                flush(self, &mut frames)?;
-            }
-        }
-        if bypass {
-            frames.push(mk(0x8AAA, 0x90));
-            frames.push(mk(0x8AAA, 0x00));
-        }
-        flush(self, &mut frames)
+        Ok(())
     }
 
     pub fn write_bus_byte(&mut self, addr: usize, v: u8) -> Result<()> {

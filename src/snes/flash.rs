@@ -8,8 +8,8 @@ use std::borrow::Cow;
 
 use super::mapper::Mapper;
 use super::{
-    OP_SFC_FLASH_PROG_0C, OP_SFC_FLASH_PROG_0D, OP_SFC_FLASH_PROG_06, OP_SFC_FLASH_PROG_07,
-    OP_SFC_FLASH_WRITE, OP_SFC_FLASH_WRITE2, OP_SFC_WRITE_BYTE, SFC,
+    ByteProgramAddrs, OP_SFC_FLASH_PROG_0C, OP_SFC_FLASH_PROG_0D, OP_SFC_FLASH_PROG_06,
+    OP_SFC_FLASH_PROG_07, OP_SFC_FLASH_WRITE, OP_SFC_FLASH_WRITE2, OP_SFC_WRITE_BYTE, SFC,
 };
 use crate::Result;
 use crate::cart::{EraseStep, Program};
@@ -115,6 +115,13 @@ pub struct Flash<'a> {
     /// Program one byte at a time (unlock bypass) instead of the firmware's
     /// bulk opcodes, which do not program C2C2 boards.
     bytewise: bool,
+    image_len: usize,
+    /// Bus address of an already-programmed `0x00` cell, used as a safe command
+    /// sink when the ROM fills the entire flash chip (`0x00 & cmd == 0x00`).
+    zero_sink: Option<usize>,
+    /// Preceding even 32 KiB LoROM window, preserved so a 64 KiB sector erase on
+    /// an odd LoROM window can restore both halves of the sector.
+    prev_lo_window: Vec<u8>,
 }
 
 impl<'a> Flash<'a> {
@@ -131,6 +138,9 @@ impl<'a> Flash<'a> {
             erase_at: 0,
             erase_cmd_sent: false,
             bytewise: false,
+            image_len: 0,
+            zero_sink: None,
+            prev_lo_window: Vec::new(),
         }
     }
 
@@ -234,22 +244,202 @@ impl<'a> Flash<'a> {
         Ok(EraseStep::Pending)
     }
 
-    /// Bytewise program, then read the window back and re-program any byte that
-    /// did not stick. USB frames are occasionally dropped, so one pass is not
-    /// enough. Only bits going 1 to 0 can be fixed without an erase.
-    fn program_verified(&mut self, addr: usize, bytes: &[u8]) -> Result<()> {
+    /// Pick `(addrs, bypass, defer_unlock_cells)` for bytewise programming of `win_addr`.
+    ///
+    /// When the chip has an unused window past `image_len`, both `unlock` and `sink`
+    /// point into that spare window (using `$80..$FF:$8000..$FFFF` on LoROM so banks
+    /// `$70..$7D` never hit SRAM decoding).
+    ///
+    /// When the ROM fills the entire chip, `unlock` aliases `(0xAAA, 0x555)` inside
+    /// `win_addr` itself (never touching previously verified windows), `+0xAAA`/`+0x555`
+    /// in `win_addr` are deferred to the end of the window, and `sink` uses an
+    /// already-programmed `0x00` cell (`0x00 & cmd == 0x00`).
+    fn prepare_bytewise_addrs(
+        &mut self,
+        win_addr: usize,
+        bytes: &[u8],
+    ) -> Result<(ByteProgramAddrs, bool, bool)> {
+        let w = self.window;
+        let spare_off = self.image_len.div_ceil(w) * w;
+        if self.flash_size > 0 && self.flash_size >= spare_off.saturating_add(w) {
+            let base = match self.mode {
+                FlashMode::Lo => mode0_addr(spare_off) | 0x80_0000,
+                _ => mode1_addr(spare_off),
+            };
+            return Ok((
+                ByteProgramAddrs {
+                    unlock: (base + 0xAAA, base + 0x555),
+                    sink: base,
+                },
+                true,
+                false,
+            ));
+        }
+
+        let unlock_base = match self.mode {
+            FlashMode::Lo => win_addr | 0x80_0000,
+            _ => win_addr,
+        };
+        let unlock = (unlock_base + 0xAAA, unlock_base + 0x555);
+
+        if self.zero_sink.is_none()
+            && let Some(z) = bytes
+                .iter()
+                .enumerate()
+                .position(|(i, &b)| i != 0xAAA && i != 0x555 && b == 0x00)
+        {
+            let z_addr = win_addr + z;
+            let seed_addrs = ByteProgramAddrs {
+                unlock,
+                sink: z_addr,
+            };
+            self.sfc
+                .program_bytes(self.writer, z_addr, &[0x00], false, seed_addrs)?;
+            if self.sfc.read_bus(z_addr, 1)?.first().copied() == Some(0x00) {
+                self.zero_sink = Some(z_addr);
+            }
+        }
+
+        if let Some(sink) = self.zero_sink {
+            return Ok((ByteProgramAddrs { unlock, sink }, true, true));
+        }
+
+        // Fallback if no `0x00` cell exists yet: look for a cell compatible with
+        // `0xA0` (`(b & 0xA0) == b`), otherwise use plain 4-cycle writes.
+        if let Some(z) = bytes
+            .iter()
+            .enumerate()
+            .position(|(i, &b)| i != 0xAAA && i != 0x555 && b != 0xFF && (b & 0xA0) == b)
+        {
+            return Ok((
+                ByteProgramAddrs {
+                    unlock,
+                    sink: win_addr + z,
+                },
+                true,
+                true,
+            ));
+        }
+
+        Ok((
+            ByteProgramAddrs {
+                unlock,
+                sink: unlock.0,
+            },
+            false,
+            true,
+        ))
+    }
+
+    /// Program one window with up to 5 missing-bit retry passes.
+    /// Returns `Ok(true)` if verified clean, `Ok(false)` if a `1 -> 0` bit flip
+    /// requires a sector erase, or `Err(FlashVerifyFailed)` if bits fail to stick.
+    fn program_window_once(&mut self, addr: usize, bytes: &[u8]) -> Result<bool> {
+        let (addrs, bypass, defer_unlock_cells) = self.prepare_bytewise_addrs(addr, bytes)?;
         let mut todo = bytes.to_vec();
         for _ in 0..5 {
-            self.sfc.program_bytes(self.writer, addr, &todo, true)?;
+            let tail = if defer_unlock_cells && todo.len() > 0xAAA {
+                let a = std::mem::replace(&mut todo[0xAAA], 0xFF);
+                let b = std::mem::replace(&mut todo[0x555], 0xFF);
+                Some((a, b))
+            } else {
+                None
+            };
+            self.sfc
+                .program_bytes(self.writer, addr, &todo, bypass, addrs)?;
+            if let Some((a, b)) = tail {
+                if a != 0xFF {
+                    self.sfc
+                        .program_bytes(self.writer, addr + 0xAAA, &[a], false, addrs)?;
+                }
+                if b != 0xFF {
+                    self.sfc
+                        .program_bytes(self.writer, addr + 0x555, &[b], false, addrs)?;
+                }
+            }
             let got = self.sfc.read_bus(addr, bytes.len())?;
+            if got == bytes {
+                return Ok(true);
+            }
+            if bytes.iter().zip(&got).any(|(&w, &g)| (g & w) != w) {
+                return Ok(false);
+            }
             todo = bytes
                 .iter()
                 .zip(&got)
                 .map(|(&w, &g)| if w == g { 0xFF } else { w })
                 .collect();
-            if todo.iter().all(|&b| b == 0xFF) {
-                return Ok(());
+        }
+        Err(crate::Error::FlashVerifyFailed)
+    }
+
+    /// Erase the flash sector(s) covering `[off .. off + self.window)`.
+    /// Bottom-boot 4 MiB C2C2 chips have `8 x 8 KiB` sectors in `0..64 KiB` and
+    /// `64 KiB` sectors above `64 KiB`.
+    fn erase_window_sectors(&mut self, off: usize) -> Result<()> {
+        let unlock_base = match self.mode {
+            FlashMode::Lo => mode0_addr(off) | 0x80_0000,
+            _ => mode1_addr(off),
+        };
+        let (u_aa, u_55) = (unlock_base + 0xAAA, unlock_base + 0x555);
+        if off < 0x1_0000 {
+            for sub in (off..off + self.window).step_by(0x2000) {
+                let (cmd_addr, read_addr) = match self.mode {
+                    FlashMode::Lo => (mode0_addr(sub) | 0x80_0000, mode0_addr(sub)),
+                    _ => (mode1_addr(sub), mode1_addr(sub)),
+                };
+                self.unlock(u_aa, u_55, cmd_addr, 0x30)?;
+                self.poll_sector(read_addr)?;
             }
+        } else {
+            let sec_off = off & !0xFFFF;
+            let (cmd_addr, read_addr) = match self.mode {
+                FlashMode::Lo => (mode0_addr(sec_off) | 0x80_0000, mode0_addr(sec_off)),
+                _ => (mode1_addr(sec_off), mode1_addr(sec_off)),
+            };
+            self.unlock(u_aa, u_55, cmd_addr, 0x30)?;
+            self.poll_sector(read_addr)?;
+        }
+        if let Some(z_addr) = self.zero_sink
+            && self.sfc.read_bus(z_addr, 1)?.first().copied() != Some(0x00)
+        {
+            self.zero_sink = None;
+        }
+        Ok(())
+    }
+
+    /// Bytewise program with read-back retry and sector-erase self-healing.
+    fn program_verified(&mut self, off: usize, addr: usize, bytes: &[u8]) -> Result<()> {
+        if self.program_window_once(addr, bytes)? {
+            if self.mode == FlashMode::Lo && (off & 0xFFFF) == 0 {
+                self.prev_lo_window.clear();
+                self.prev_lo_window.extend_from_slice(bytes);
+            }
+            return Ok(());
+        }
+
+        // Overprogrammed bit (`1 -> 0` where `1` is wanted): erase the sector(s)
+        // covering this window, restore the paired even LoROM half if it shared
+        // the erased 64 KiB sector, and re-program this window.
+        self.erase_window_sectors(off)?;
+        if self.mode == FlashMode::Lo
+            && (off & 0xFFFF) == WINDOW_LO
+            && !self.prev_lo_window.is_empty()
+        {
+            let prev_addr = mode0_addr(off - WINDOW_LO);
+            let prev = self.prev_lo_window.clone();
+            if self.sfc.read_bus(prev_addr, prev.len())? != prev
+                && !self.program_window_once(prev_addr, &prev)?
+            {
+                return Err(crate::Error::FlashVerifyFailed);
+            }
+        }
+        if self.program_window_once(addr, bytes)? {
+            if self.mode == FlashMode::Lo && (off & 0xFFFF) == 0 {
+                self.prev_lo_window.clear();
+                self.prev_lo_window.extend_from_slice(bytes);
+            }
+            return Ok(());
         }
         Err(crate::Error::FlashVerifyFailed)
     }
@@ -302,6 +492,8 @@ impl Program for Flash<'_> {
     fn identify(&mut self) -> Result<usize> {
         self.erase_at = 0;
         self.erase_cmd_sent = false;
+        self.zero_sink = None;
+        self.prev_lo_window.clear();
         self.sfc.init()?;
         if self.mode == FlashMode::Homebrew {
             self.sfc.write_bus_byte(0x70009C, 7)?;
@@ -328,6 +520,7 @@ impl Program for Flash<'_> {
     }
 
     fn erase_step(&mut self, image_len: usize) -> Result<EraseStep> {
+        self.image_len = image_len;
         if self.mode == FlashMode::Homebrew && use_sector_erase(self.flash_size, image_len) {
             self.erase_sector(image_len)
         } else {
@@ -343,7 +536,7 @@ impl Program for Flash<'_> {
                 FlashMode::Lo => (mode0_addr(off), window_bytes(data, WINDOW_LO)),
                 _ => (mode1_addr(off), window_bytes(data, WINDOW_HI)),
             };
-            return self.program_verified(addr, &bytes);
+            return self.program_verified(off, addr, &bytes);
         }
         match self.mode {
             FlashMode::Lo => self.send_bulk(mode0_addr(off), &window_bytes(data, WINDOW_LO)),
@@ -985,5 +1178,150 @@ mod tests {
         let cmds = byte_cmds(&log.borrow().frames[before..]);
         assert_eq!(cmds.last().copied(), Some((0x0B, 0x8AAA, 0x10)));
         assert!(cmds.iter().all(|c| c.1 != 0xC0_0000));
+    }
+
+    #[test]
+    fn bytewise_spare_window_isolates_unlock_avoids_sram_and_caps_batches() {
+        // 3.5 MiB LoROM image on a 4 MiB chip (`0x16`): spare window is at
+        // offset `0x38_0000`, whose `mode0_addr` is `$70:8000` (SRAM bank
+        // range `$70..$7D`), so `| 0x80_0000` must map it to `$F0:8000`.
+        let mut win0 = vec![0xFFu8; WINDOW_LO];
+        for (i, slot) in win0[..250].iter_mut().enumerate() {
+            *slot = (i as u8) & 0x7F;
+        }
+        let mut partial = win0.clone();
+        partial[42] = 0xFF; // simulate one dropped byte on pass 1
+
+        let (mut sfc, log) = harness(vec![
+            cfi_buf(0x16, false),
+            id_buf(ID_C2C2),
+            vec![0xFF; CFI_LEN],
+            partial,
+            win0.clone(),
+        ]);
+        let mut flash = Flash::new(&mut sfc, Mapper::LoRom);
+        flash.set_bytewise(true);
+        assert_eq!(flash.identify().unwrap(), 0x40_0000);
+        assert_eq!(flash.erase_step(0x38_0000).unwrap(), EraseStep::Pending);
+        assert_eq!(flash.erase_step(0x38_0000).unwrap(), EraseStep::Done);
+
+        log.borrow_mut().frames.clear();
+        log.borrow_mut().sends.clear();
+        flash.program_chunk(0, &win0[..250]).unwrap();
+
+        // Every MSC write stays strictly below Linux's 240-sector (120 KiB)
+        // usb-storage `max_sectors_kb` split boundary.
+        let sends = log.borrow().sends.clone();
+        assert!(sends.iter().all(|&n| n > 0 && n < 240), "sends={sends:?}");
+
+        // Every command/sink cycle lands in `$F0:8000..$F0:FFFF`, never bank 0
+        // (`0x8AAA`/`0x8555`) and never `$70:8000`.
+        let cmds = byte_cmds(&log.borrow().frames);
+        assert!(cmds.iter().all(|&(_, a, _)| a != 0x8AAA && a != 0x8555));
+        assert!(cmds.iter().all(|&(_, a, _)| (a & 0xFF_0000) != 0x70_0000));
+        assert!(cmds.iter().any(|&(_, a, v)| a == 0xF0_8AAA && v == 0x20));
+        assert!(cmds.iter().any(|&(_, a, v)| a == 0xF0_8000 && v == 0xA0));
+        // Pass 2 re-sent the single dropped byte (`addr 0x8000 + 42`).
+        let writes_42 = cmds
+            .iter()
+            .filter(|&&(_, a, v)| a == 0x8000 + 42 && v == win0[42])
+            .count();
+        assert_eq!(writes_42, 2);
+    }
+
+    #[test]
+    fn bytewise_full_chip_uses_zero_sink_and_never_touches_bank0_later() {
+        // 512 KiB chip (`0x13`) completely filled by a 512 KiB LoROM image:
+        // no spare window exists past `image_len`.
+        let mut win0 = vec![0xFFu8; WINDOW_LO];
+        win0[7] = 0x00; // zero sink candidate
+        win0[0x555] = 0x34;
+        win0[0xAAA] = 0xA9;
+        let mut win1 = vec![0xFFu8; WINDOW_LO];
+        win1[0] = 0x12;
+        win1[0xAAA] = 0x7E;
+
+        let (mut sfc, log) = harness(vec![
+            cfi_buf(0x13, false),
+            id_buf(ID_C2C2),
+            vec![0xFF; CFI_LEN],
+            vec![0x00], // seed read-back of `0x8007`
+            win0.clone(),
+            win1.clone(),
+        ]);
+        let mut flash = Flash::new(&mut sfc, Mapper::LoRom);
+        flash.set_bytewise(true);
+        assert_eq!(flash.identify().unwrap(), 0x8_0000);
+        assert_eq!(flash.erase_step(0x8_0000).unwrap(), EraseStep::Pending);
+        assert_eq!(flash.erase_step(0x8_0000).unwrap(), EraseStep::Done);
+
+        flash.program_chunk(0, &win0).unwrap();
+        log.borrow_mut().frames.clear();
+
+        // Programming window 1 (`0x8000`, bus `0x01_8000`) may write `0xA0` to
+        // the `0x00` sink at `0x8007` (`0x00 & 0xA0 == 0x00`), must use window
+        // 1's own `$81:8AAA`/`$81:8555` unlock aliases, and must NEVER touch
+        // bank 0's `0x8AAA`/`0x8555` (`0x80_8AAA`/`0x80_8555`).
+        flash.program_chunk(WINDOW_LO, &win1).unwrap();
+        let cmds = byte_cmds(&log.borrow().frames);
+        assert!(cmds.iter().all(|&(_, a, _)| {
+            a != 0x00_8AAA && a != 0x00_8555 && a != 0x80_8AAA && a != 0x80_8555
+        }));
+        assert!(cmds.iter().any(|&(_, a, v)| a == 0x81_8AAA && v == 0x20));
+        assert!(cmds.iter().any(|&(_, a, v)| a == 0x00_8007 && v == 0xA0));
+        // Window 1's `+0xAAA` (`0x01_8AAA`) was deferred after `0x01_8000`.
+        let pos_0 = cmds
+            .iter()
+            .position(|&(_, a, v)| a == 0x01_8000 && v == 0x12)
+            .unwrap();
+        let pos_aaa = cmds
+            .iter()
+            .position(|&(_, a, v)| a == 0x01_8AAA && v == 0x7E)
+            .unwrap();
+        assert!(pos_aaa > pos_0);
+    }
+
+    #[test]
+    fn bytewise_overprogrammed_bit_erases_sector_and_restores_paired_lorom_half() {
+        let mut even = vec![0xFFu8; WINDOW_LO];
+        even[0] = 0x55;
+        let mut odd = vec![0xFFu8; WINDOW_LO];
+        odd[0xAAA] = 0xA9;
+        let mut corrupted_odd = odd.clone();
+        corrupted_odd[0xAAA] = 0xA1; // bit 3 cleared `1 -> 0` (cannot fix without erase)
+
+        let (mut sfc, log) = harness(vec![
+            cfi_buf(0x16, false),
+            id_buf(ID_C2C2),
+            vec![0xFF; CFI_LEN],
+            even.clone(),          // even window (`0x1_0000`) read-back OK
+            corrupted_odd,         // odd window (`0x1_8000`) first read-back has `0xA1`
+            vec![0xFF; CFI_LEN],   // 64 KiB sector-erase poll at `0x1_0000`
+            vec![0xFF; WINDOW_LO], // check of paired even window sees it was erased
+            even.clone(),          // paired even window re-programmed OK
+            odd.clone(),           // odd window re-programmed OK
+        ]);
+        let mut flash = Flash::new(&mut sfc, Mapper::LoRom);
+        flash.set_bytewise(true);
+        assert_eq!(flash.identify().unwrap(), 0x40_0000);
+        assert_eq!(flash.erase_step(0x20_0000).unwrap(), EraseStep::Pending);
+        assert_eq!(flash.erase_step(0x20_0000).unwrap(), EraseStep::Done);
+
+        flash.program_chunk(0x1_0000, &even).unwrap();
+        log.borrow_mut().frames.clear();
+        flash.program_chunk(0x1_8000, &odd).unwrap();
+
+        let cmds = byte_cmds(&log.borrow().frames);
+        // Issued sector erase (`0x30`) to the 64 KiB sector at `0x1_0000`
+        // (`mode0_addr(0x1_0000) | 0x80_0000 == 0x82_8000`), restored `even[0]`
+        // at `0x02_8000`, and re-programmed `odd[0xAAA]` at `0x03_8AAA`.
+        assert!(cmds.iter().any(|&(_, a, v)| a == 0x82_8000 && v == 0x30));
+        assert!(cmds.iter().any(|&(_, a, v)| a == 0x02_8000 && v == 0x55));
+        assert_eq!(
+            cmds.iter()
+                .filter(|&&(_, a, v)| a == 0x03_8AAA && v == 0xA9)
+                .count(),
+            2
+        );
     }
 }
