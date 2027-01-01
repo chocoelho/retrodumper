@@ -112,6 +112,27 @@ impl SFC {
         self.read_bus(addr, data.len())
     }
 
+    /// Debug probe: erase the flash sector containing `addr`, wait for 0xFF.
+    pub fn debug_erase_sector(&mut self, op: u8, addr: usize) -> Result<bool> {
+        for (a, v) in [
+            (0x8AAA, 0xAA),
+            (0x8555, 0x55),
+            (0x8AAA, 0x80),
+            (0x8AAA, 0xAA),
+            (0x8555, 0x55),
+            (addr, 0x30),
+        ] {
+            self.write_opcode_byte(op, a, v)?;
+        }
+        for _ in 0..200 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            if self.read_bus(addr, 1)?[0] == 0xFF {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Program `data` at `addr` one byte at a time (4 frames per byte, batched).
     /// Bytes equal to 0xFF are skipped since the chip is erased.
     pub fn program_bytes(&mut self, op: u8, addr: usize, data: &[u8], bypass: bool) -> Result<()> {

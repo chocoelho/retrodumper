@@ -468,6 +468,17 @@ fn cmd_snes_write_save(args: &[String]) -> Result<(), Error> {
 }
 
 fn cmd_debug(args: &[String]) -> Result<(), Error> {
+    if args.len() == 2 && args[0] == "erase-sector" {
+        let addr = parse_c_int(&args[1])
+            .and_then(|v| usize::try_from(v).ok())
+            .ok_or_else(|| Error::Cli(format!("debug: bad address: {}", args[1])))?;
+        let dev = open_device()?;
+        let mut sfc = SFC::new(Box::new(dev));
+        sfc.init()?;
+        let ok = sfc.debug_erase_sector(0x0B, addr)?;
+        eprintln!("erase-sector {addr:#08x}: {}", if ok { "blank" } else { "TIMEOUT" });
+        return Ok(());
+    }
     if args.len() == 3 && args[0] == "patch" {
         let addr = parse_c_int(&args[1])
             .and_then(|v| usize::try_from(v).ok())
@@ -476,7 +487,7 @@ fn cmd_debug(args: &[String]) -> Result<(), Error> {
         let dev = open_device()?;
         let mut sfc = SFC::new(Box::new(dev));
         sfc.init()?;
-        sfc.program_bytes(0x0B, addr, &data, true)?;
+        sfc.program_bytes(0x0B, addr, &data, std::env::var("NOBYPASS").is_err())?;
         let got = sfc.read_bus(addr, data.len())?;
         let bad = got.iter().zip(&data).filter(|(g, w)| **w != 0xFF && g != w).count();
         eprintln!("patched {} bytes at {addr:#08x}, {bad} mismatches", data.len());
